@@ -20,22 +20,22 @@ let currentMediaBytes = 0;
 const MAX_MEDIA_BYTES = 500 * 1024 * 1024; // 500MB 上限
 
 // ================= 自作API 通信基盤 =================
-// トークンとユーザー情報をローカルストレージで管理します
-let currentUser = JSON.parse(localStorage.getItem('motion_user') || 'null');
+// セッションは httpOnly Cookie (__Host-motion_session) で管理し、JWT は JS から触れない。
+// currentUser は起動時に /api/auth/me (Cookie 認証) で取得してメモリ上だけに保持する。
+let currentUser = null;
 
 const API_BASE = ''; // K8s環境でフロントとバックエンドを同じドメインにする想定
 
 // APIリクエスト用の共通関数（JWTトークンを自動付与）
 async function apiFetch(endpoint, options = {}) {
-    const token = localStorage.getItem('motion_token');
     if (!options.headers) options.headers = {};
+    if (!options.credentials) options.credentials = 'same-origin';
     
     if (!(options.body instanceof FormData)) {
         options.headers['Content-Type'] = 'application/json';
     }
-    if (token) {
-        options.headers['Authorization'] = `Bearer ${token}`;
-    }
+    // JWT は httpOnly Cookie で自動送信されるため、認証ヘッダーは付けない。
+    // (APIキーを使う外部クライアント向けのヘッダー認証はバックエンド側で引き続き対応)
     
     const res = await fetch(`${API_BASE}${endpoint}`, options);
     if (!res.ok) {
@@ -51,8 +51,6 @@ async function apiFetch(endpoint, options = {}) {
         if (res.status === 401 && !endpoint.startsWith('/api/auth/') && !sessionExpiredShown) {
             sessionExpiredShown = true;
             currentUser = null;
-            localStorage.removeItem('motion_token');
-            localStorage.removeItem('motion_user');
             showAuthModal();
         }
         throw err;
@@ -60,6 +58,23 @@ async function apiFetch(endpoint, options = {}) {
     // DELETEなどレスポンスが空の場合の考慮
     const text = await res.text();
     return text ? JSON.parse(text) : {};
+}
+
+// ログアウト: httpOnly Cookie は JS から消せないためバックエンドの logout で消去する
+async function callLogoutEndpoint() {
+    try {
+        await fetch(`${API_BASE}/api/auth/logout`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+        });
+    } catch (e) { /* Cookie 消去に失敗しても画面側はログイン画面へ戻す */ }
+    currentUser = null;
+}
+async function performLogout() {
+    await callLogoutEndpoint();
+    location.reload();
 }
 
 // セッション切れの再ログイン導線を二重表示しないためのフラグ（ログイン成功時は reload でリセットされる）
@@ -323,8 +338,9 @@ async function initApp() {
             return;
         }
 
-        const token = localStorage.getItem('motion_token');
-        if (!token || !currentUser) throw new Error('Not logged in');
+        // Cookie セッションでログイン状態を確認する (localStorage は見ない)
+        const me = await apiFetch('/api/auth/me');
+        currentUser = { id: me.id, email: me.email, role: me.role, status: me.status };
 
         // 未承認ユーザーのブロック
         if (currentUser.role !== 'admin' && currentUser.status !== 'approved') {
@@ -385,8 +401,6 @@ async function initApp() {
     } catch (err) {
         if (syncLoader) syncLoader.classList.add('hidden');
         currentUser = null;
-        localStorage.removeItem('motion_token');
-        localStorage.removeItem('motion_user');
         showAuthModal();
     }
 }
@@ -457,8 +471,7 @@ function showAuthModal() {
                     method: 'POST',
                     body: JSON.stringify({ email, password: pass })
                 });
-                localStorage.setItem('motion_token', res.token);
-                localStorage.setItem('motion_user', JSON.stringify(res.user));
+                currentUser = res.user;
                 location.reload();
             }
         } catch (e) {
@@ -467,10 +480,8 @@ function showAuthModal() {
     };
 }
 
-document.getElementById('btn-logout')?.addEventListener('click', () => {
-    localStorage.removeItem('motion_token');
-    localStorage.removeItem('motion_user');
-    location.reload();
+document.getElementById('btn-logout')?.addEventListener('click', async () => {
+    await performLogout();
 });
 
 function showPendingApprovalModal(email) {
@@ -491,11 +502,8 @@ function showPendingApprovalModal(email) {
             <button type="button" id="pending-logout-btn" class="primary-btn" style="margin-bottom:8px;">ログアウトして別のアカウントでログイン</button>
         `;
 
-        document.getElementById('pending-logout-btn').onclick = () => {
-            localStorage.removeItem('motion_token');
-            localStorage.removeItem('motion_user');
-            currentUser = null;
-            location.reload();
+        document.getElementById('pending-logout-btn').onclick = async () => {
+            await performLogout();
         };
     }
     authOverlay.classList.remove('hidden');
@@ -2847,7 +2855,8 @@ document.getElementById('btn-reset')?.addEventListener('click', async () => {
                     await apiFetch(`/api/pages/${doc.id}`, { method: 'DELETE' });
                 }
             }
-            localStorage.clear(); 
+            localStorage.clear();
+            await callLogoutEndpoint();
             location.reload();
         } catch (err) {
             showToast("リセット失敗: " + err.message, { type: 'error' });
@@ -3509,7 +3518,7 @@ async function exportAllDataAndImages() {
     const imgFolder = zip.folder("images");
     for (const fileName of fileNames) {
         try {
-            const response = await fetch(`${API_BASE}/uploads/${fileName}`);
+            const response = await fetch(`${API_BASE}/uploads/${fileName}`, { credentials: 'same-origin' });
             if (!response.ok) throw new Error(`HTTPエラー: ${response.status}`);
             
             const blob = await response.blob();
@@ -3899,8 +3908,7 @@ async function passkeyLoginFlow(mediation) {
     const cred = await navigator.credentials.get(requestOptions);
     if (!cred) throw new Error('パスキーが選択されませんでした');
     const res = await apiFetch('/api/auth/passkeys/login/verify', { method: 'POST', body: JSON.stringify({ response: credentialToJSON(cred) }) });
-    localStorage.setItem('motion_token', res.token);
-    localStorage.setItem('motion_user', JSON.stringify(res.user));
+    currentUser = res.user;
     location.reload();
 }
 
@@ -3995,8 +4003,7 @@ function showTokenLinkForm(kind, token) {
         try {
             if (isReset) {
                 await apiFetch('/api/auth/password/reset', { method: 'POST', body: JSON.stringify({ token, new_password: pass }) });
-                localStorage.removeItem('motion_token');
-                localStorage.removeItem('motion_user');
+                await callLogoutEndpoint();
                 showToast('パスワードを再設定しました。新しいパスワードでログインしてください。', { type: 'success', duration: 9000 });
             } else {
                 await apiFetch('/api/auth/verify', { method: 'POST', body: JSON.stringify({ token, password: pass }) });
@@ -4028,7 +4035,7 @@ document.getElementById('btn-change-password')?.addEventListener('click', async 
             method: 'POST',
             body: JSON.stringify({ current_password: current, new_password: next }),
         });
-        if (res.token) localStorage.setItem('motion_token', res.token);
+        // 新しい JWT はバックエンドが Cookie をローテーションして返すため保存処理は不要
         currentEl.value = ''; newEl.value = ''; confirmEl.value = '';
         showToast('パスワードを変更しました（他のセッションはログアウトされました）', { type: 'success' });
     } catch (e) {
@@ -4138,8 +4145,8 @@ document.getElementById('btn-add-passkey')?.addEventListener('click', async () =
 document.getElementById('btn-revoke-sessions')?.addEventListener('click', async () => {
     if (!(await showConfirm('他のすべてのセッション（端末）をログアウトさせますか？この端末はログインしたままになります。', { danger: true }))) return;
     try {
-        const res = await apiFetchWithStepUp('/api/auth/revoke-sessions', { method: 'POST', body: '{}' });
-        if (res.token) localStorage.setItem('motion_token', res.token);
+        await apiFetchWithStepUp('/api/auth/revoke-sessions', { method: 'POST', body: '{}' });
+        // この端末用の新しい JWT は Cookie でローテーション済み
         showToast('他のセッションをすべて失効させました', { type: 'success' });
     } catch (e) {
         showToast('失効に失敗しました: ' + e.message, { type: 'error' });

@@ -1417,9 +1417,11 @@ function renderHome() {
     displayPages.forEach(p => {
         const card = document.createElement('div');
         card.className = 'recent-page-card';
-        card.innerHTML = `<svg class="icon"><use href="#icon-page"></use></svg> <span>${p.title || '無題'}</span>`;
+        // M-01: titles are untrusted data — never interpolate into innerHTML.
+        card.innerHTML = `<svg class="icon"><use href="#icon-page"></use></svg> <span></span>`;
+        card.querySelector('span').textContent = p.title || '無題';
         if (p.isLocked) {
-            card.innerHTML += `<svg class="icon" style="margin-left:auto; width:14px; height:14px;"><use href="#icon-lock"></use></svg>`;
+            card.insertAdjacentHTML('beforeend', `<svg class="icon" style="margin-left:auto; width:14px; height:14px;"><use href="#icon-lock"></use></svg>`);
         }
         card.onclick = () => openPage(p.id);
         container.appendChild(card);
@@ -1565,7 +1567,7 @@ pageTitleEl.addEventListener('input', (e) => {
     document.title = `${val || '無題'} - Motion`; // ★追加：ブラウザのタブ名も同期
     updateTreeTitle(state.currentPageId);
     updateBreadcrumb(state.currentPageId);
-    document.querySelectorAll(`.block-content[data-link-id="${state.currentPageId}"]`).forEach(el => el.innerHTML = `📄 ${val || '無題'}`);
+    document.querySelectorAll(`.block-content[data-link-id="${state.currentPageId}"]`).forEach(el => { el.textContent = `📄 ${val || '無題'}`; });
 
     clearTimeout(titleDebounceTimer);
     titleDebounceTimer = setTimeout(async () => {
@@ -1740,14 +1742,24 @@ function renderBlocks(blockArray, container) {
             content.tabIndex = 0; 
             content.dataset.linkId = blockData.content;
             const target = state.pages[blockData.content];
-            content.innerHTML = target ? `📄 ${target.title || '無題'}` : `📄 削除されたページ`;
+            content.textContent = target ? `📄 ${target.title || '無題'}` : `📄 削除されたページ`;
             if(target) content.onclick = () => openPage(blockData.content);
             content.addEventListener('keydown', handleNonTextKeydown);
         } else if (blockData.type === 'image') {
             content.contentEditable = "false"; 
             content.tabIndex = 0;
             if (blockData.fileId) content.dataset.fileId = blockData.fileId;
-            content.innerHTML = `<img src="${blockData.content}" alt="画像">`;
+            // M-01: build the <img> with DOM APIs (no attribute interpolation)
+            // and allow only http/https, data:image, or same-origin relative URLs.
+            const imgUrl = typeof blockData.content === 'string' ? blockData.content.trim() : '';
+            if (/^(https?:\/\/|data:image\/|\/(?!\/))/i.test(imgUrl)) {
+                const img = document.createElement('img');
+                img.src = imgUrl;
+                img.alt = '画像';
+                content.appendChild(img);
+            } else {
+                content.textContent = '[画像を表示できません]';
+            }
             content.onclick = () => content.focus();
             content.addEventListener('keydown', handleNonTextKeydown);
         }else if (blockData.type === 'table') {
@@ -1935,8 +1947,14 @@ function renderBlocks(blockArray, container) {
             renderTable(tData);
             content.addEventListener('keydown', handleNonTextKeydown);
         } else {
-            content.contentEditable = "true"; 
-            content.innerHTML = blockData.content || '';
+            content.contentEditable = "true";
+            // M-01: sanitise at RENDER time with the same DOMPurify profile the
+            // save path uses — API-written blocks bypass the save path, so
+            // save-time-only sanitising is not sufficient.
+            content.innerHTML = window.DOMPurify
+                ? DOMPurify.sanitize(blockData.content || '', { ALLOWED_TAGS: ['a','br','b','strong','i','em','u','s','strike','span'], ALLOWED_ATTR: ['href','target','rel','style','class'] })
+                : '';
+            if (!window.DOMPurify) content.textContent = blockData.content || '';
             content.addEventListener('keydown', handleBlockKeydown); 
             content.addEventListener('input', handleBlockInput); 
             content.addEventListener('paste', handleBlockPaste);

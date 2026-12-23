@@ -1617,19 +1617,27 @@ function showPasswordModal(lockParentId, onSuccess) {
     modalPass.value = ''; 
     modalPass.focus();
     
-    document.getElementById('modal-submit').onclick = () => {
-        const pass = modalPass.value; 
+    document.getElementById('modal-submit').onclick = async () => {
+        const pass = modalPass.value;
         const parentPage = state.pages[lockParentId];
-        
-        const inputHash = CryptoJS.SHA256(pass).toString();
 
-        if (inputHash === parentPage.password) {
-            parentPage.isUnlockedSession = true;
-            modalPass.value = '';
-            overlay.classList.add('hidden'); 
-            if(onSuccess) onSuccess();
-        } else {
-            showToast("パスワードが間違っています。", { type: 'error' });
+        // M-03 以降、サーバーは password_hash を返さないため手元では照合できない
+        // （旧実装は null と比較することになり、再読込後は正しいパスワードでも必ず不一致だった）。
+        // 照合はサーバー側 (POST /api/pages/:id/verify-password) で行い、ok/ng だけを受け取る。
+        try {
+            const result = await apiFetch(`/api/pages/${lockParentId}/verify-password`, { method: 'POST', body: JSON.stringify({ password: pass }) });
+            if (result && result.ok) {
+                parentPage.isUnlockedSession = true;
+                modalPass.value = '';
+                overlay.classList.add('hidden');
+                if(onSuccess) onSuccess();
+            } else {
+                showToast("パスワードが間違っています。", { type: 'error' });
+                modalPass.value = '';
+                modalPass.focus();
+            }
+        } catch (e) {
+            showToast(e.message || "パスワードの確認に失敗しました。", { type: 'error' });
             modalPass.value = '';
             modalPass.focus();
         }
